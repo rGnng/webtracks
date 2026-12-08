@@ -194,7 +194,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(detail["songs"][0]["addSequence"], 1)
 
 
-    def test_rekey_preserves_metadata_and_stable_ids(self):
+    def test_identifier_change_immediately_rewrites_ids_and_preserves_metadata(self):
         conn = sqlite3.connect(self.db.path)
         conn.row_factory = sqlite3.Row
         song = dict(conn.execute("SELECT * FROM songs").fetchone())
@@ -204,54 +204,58 @@ class DatabaseTests(unittest.TestCase):
         )
         conn.execute(
             "INSERT INTO playlists(id, name, date_created, date_modified)"
-            " VALUES('playlist-1', 'Rekey Test', 1, 1)"
+            " VALUES('playlist-1', 'Rename Test', 1, 1)"
         )
         conn.execute(
             "INSERT INTO playlist_items(playlist_id, song_id, position,"
             " added_at) VALUES('playlist-1', ?, 0, 1)",
             (song["id"],),
         )
-        conn.commit()
-        conn.close()
-
-        result = self.db.rekey_libraries()
-        conn = sqlite3.connect(self.db.path)
-        conn.row_factory = sqlite3.Row
-        rekeyed = dict(conn.execute("SELECT * FROM songs").fetchone())
-        item = dict(conn.execute(
-            "SELECT * FROM playlist_items WHERE playlist_id = 'playlist-1'"
-        ).fetchone())
-        library = dict(conn.execute("SELECT * FROM libraries").fetchone())
-        conn.close()
-        self.assertEqual(rekeyed["id"], song["id"])
-        self.assertEqual(rekeyed["loved"], 1)
-        self.assertEqual(rekeyed["play_count"], 7)
-        self.assertEqual(item["song_id"], song["id"])
-        self.assertTrue(result["backup"])
-        self.assertTrue(
-            os.path.isfile(
-                os.path.join(os.path.dirname(self.db.path), result["backup"])
-            )
-        )
-
-        conn = sqlite3.connect(self.db.path)
         conn.execute(
-            "UPDATE libraries SET identifier = 'renamedlib' WHERE id = ?",
-            (library["id"],),
+            "INSERT INTO player_queue(id, queue_entries, base_queue_entries,"
+            " next_queue_id, current_index, elapsed, updated_at)"
+            " VALUES(1, ?, ?, 2, 0, 12, 1)",
+            (
+                json.dumps([{"id": 1, "songID": song["id"]}]),
+                json.dumps([{"id": 1, "songID": song["id"]}]),
+            ),
         )
         conn.commit()
         conn.close()
-        second = self.db.rekey_libraries()
-        conn = sqlite3.connect(self.db.path)
-        conn.row_factory = sqlite3.Row
-        changed = dict(conn.execute("SELECT * FROM songs").fetchone())
-        conn.close()
+
         expected = song_uuid(
             "renamedlib", normalize_relative_path("Artist/Album/01 Song.flac")
         )
-        self.assertEqual(changed["id"], expected)
-        self.assertNotEqual(changed["id"], song["id"])
-        self.assertIn(song["id"], second["songIDMap"])
+        result = self.db.set_library_identifier(self.music, "renamedlib")
+        self.assertEqual(result["identifier"], "renamedlib")
+        self.assertEqual(result["id_namespace"], "renamedlib")
+        self.assertEqual(result["songIDMap"], {song["id"]: expected})
+
+        conn = sqlite3.connect(self.db.path)
+        conn.row_factory = sqlite3.Row
+        renamed = dict(conn.execute("SELECT * FROM songs").fetchone())
+        item = dict(conn.execute(
+            "SELECT * FROM playlist_items WHERE playlist_id = 'playlist-1'"
+        ).fetchone())
+        queue = dict(conn.execute(
+            "SELECT queue_entries, base_queue_entries FROM player_queue"
+        ).fetchone())
+        library = dict(conn.execute("SELECT * FROM libraries").fetchone())
+        conn.close()
+        self.assertEqual(renamed["id"], expected)
+        self.assertNotEqual(renamed["id"], song["id"])
+        self.assertEqual(renamed["library_id"], library["id"])
+        self.assertEqual(renamed["loved"], 1)
+        self.assertEqual(renamed["play_count"], 7)
+        self.assertEqual(item["song_id"], expected)
+        self.assertEqual(
+            json.loads(queue["queue_entries"])[0]["songID"], expected
+        )
+        self.assertEqual(
+            json.loads(queue["base_queue_entries"])[0]["songID"], expected
+        )
+        self.assertEqual(library["identifier"], "renamedlib")
+        self.assertEqual(library["id_namespace"], "renamedlib")
 
 
     def test_library_identity_comes_from_database(self):
@@ -270,21 +274,23 @@ class DatabaseTests(unittest.TestCase):
 
         library = self.db.set_library_identifier(self.music, "renamedlib")
         self.assertEqual(library["identifier"], "renamedlib")
-        self.assertEqual(library["id_namespace"], "testlib")
-        result = self.db.rekey_libraries()
+        self.assertEqual(library["id_namespace"], "renamedlib")
         expected = song_uuid(
             "renamedlib", normalize_relative_path("Artist/Album/01 Song.flac")
         )
         conn = sqlite3.connect(self.db.path)
         conn.row_factory = sqlite3.Row
         song = dict(conn.execute("SELECT * FROM songs").fetchone())
-        library = dict(conn.execute("SELECT * FROM libraries").fetchone())
         conn.close()
         self.assertEqual(song["id"], expected)
-        self.assertEqual(library["id_namespace"], "renamedlib")
         self.assertEqual(
-            result["namespaceByPath"][os.path.realpath(self.music)],
-            "renamedlib",
+            library["songIDMap"],
+            {
+                song_uuid(
+                    "testlib",
+                    normalize_relative_path("Artist/Album/01 Song.flac"),
+                ): expected,
+            },
         )
 
 
@@ -872,36 +878,6 @@ class ApiTests(unittest.TestCase):
         self.assertIsNone(public_job["summary"])
         self.assertEqual(public_job["errors"], [])
         self.assertEqual(public_job["message"], "")
-
-    def test_setup_rekey_requires_admin_and_finishes(self):
-        self.assertEqual(
-            self.client.post("/api/setup/rekey").status_code, 401
-        )
-        token = self.client.post(
-            "/api/setup/login", json={"password": "1"}
-        ).get_json()["token"]
-        headers = {"Authorization": "Bearer " + token}
-        started = self.client.post("/api/setup/rekey", headers=headers)
-        self.assertEqual(started.status_code, 202)
-        job = started.get_json()["job"]
-        for _ in range(60):
-            if not job.get("running"):
-                break
-            time.sleep(0.05)
-            job = self.client.get(
-                "/api/setup/rekey", headers=headers
-            ).get_json()
-        self.assertFalse(job["running"])
-        self.assertEqual(job["phase"], "Done")
-        self.assertEqual(job["summary"]["songs"], 1)
-        self.assertTrue(job["summary"]["backup"])
-        public_job = self.client.get("/api/setup/rekey").get_json()
-        self.assertIsNone(public_job["summary"])
-        self.assertEqual(public_job["errors"], [])
-        self.assertEqual(public_job["message"], "")
-        songs = self.client.get("/api/songs").get_json()["songs"]
-        self.assertEqual(len(songs), 1)
-
     def test_admin_login_bruteforce_lock_returns_password_error(self):
         app = create_app(
             Config(
@@ -991,51 +967,6 @@ class ApiTests(unittest.TestCase):
         self.assertIsNone(public_job["summary"])
         self.assertEqual(public_job["errors"], [])
         self.assertEqual(public_job["message"], "")
-
-    def test_rekey_updates_namespace_in_database_only(self):
-        config_path = os.path.join(self.root, "config.json")
-        with open(config_path, "w", encoding="utf-8") as handle:
-            json.dump({
-                "database_dir": "data",
-                "libraries": [{"path": self.music}],
-            }, handle)
-        self.db.set_library_identifier(self.music, "newidentifier")
-        app = create_app(
-            Config(
-                self.db_path,
-                self.artwork,
-                read_only=False,
-                config_path=config_path,
-                libraries=[{"path": self.music}],
-            )
-        )
-        client = app.test_client()
-        token = client.post(
-            "/api/setup/login", json={"password": "1"}
-        ).get_json()["token"]
-        started = client.post(
-            "/api/setup/rekey",
-            headers={"Authorization": "Bearer " + token},
-        )
-        self.assertEqual(started.status_code, 202)
-        job = started.get_json()["job"]
-        for _ in range(80):
-            if not job.get("running"):
-                break
-            time.sleep(0.05)
-            job = client.get("/api/setup/rekey").get_json()
-        self.assertFalse(job["running"])
-        self.assertEqual(job["phase"], "Done")
-        with open(config_path, "r", encoding="utf-8") as handle:
-            values = json.load(handle)
-        self.assertEqual(values["libraries"], [{"path": self.music}])
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        library = dict(conn.execute("SELECT * FROM libraries").fetchone())
-        conn.close()
-        self.assertEqual(library["identifier"], "newidentifier")
-        self.assertEqual(library["id_namespace"], "newidentifier")
-
     def test_status_presence_and_ready_state(self):
         first = self.client.post(
             "/api/status",
@@ -1055,7 +986,7 @@ class ApiTests(unittest.TestCase):
         ).get_json()
         self.assertEqual(repeat["online"], 2)
 
-    def test_setup_library_id_update_keeps_namespace(self):
+    def test_setup_library_id_update_rewrites_song_ids_immediately(self):
         config_path = os.path.join(self.root, "config.json")
         with open(config_path, "w", encoding="utf-8") as handle:
             json.dump({
@@ -1088,16 +1019,24 @@ class ApiTests(unittest.TestCase):
             "/api/setup/library", json=payload, headers=headers
         )
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.get_json()["rekeyRequired"])
+        body = response.get_json()
+        self.assertNotIn("rekeyRequired", body)
+        self.assertEqual(body["library"]["identifier"], "renamed")
+        self.assertEqual(body["library"]["namespace"], "renamed")
+        expected = song_uuid("renamed", normalize_relative_path("tone.wav"))
+        self.assertEqual(body["songIDMap"], {self.song_id: expected})
         with open(config_path, "r", encoding="utf-8") as handle:
             values = json.load(handle)
         self.assertEqual(values["libraries"], [{"path": self.music}])
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         library = dict(conn.execute("SELECT * FROM libraries").fetchone())
+        song = dict(conn.execute("SELECT * FROM songs").fetchone())
         conn.close()
         self.assertEqual(library["identifier"], "renamed")
-        self.assertEqual(library["id_namespace"], "api")
+        self.assertEqual(library["id_namespace"], "renamed")
+        self.assertEqual(song["id"], expected)
+        self.assertEqual(song["library_id"], library["id"])
 
     def test_setup_add_library_requires_admin_and_validates_overlap(self):
         second = os.path.join(self.root, "Second Library")
@@ -1602,10 +1541,6 @@ class ApiTests(unittest.TestCase):
             self.client.post(
                 "/api/setup/scan", json={"mode": "quick"}
             ).status_code,
-            401,
-        )
-        self.assertEqual(
-            self.client.post("/api/setup/rekey").status_code,
             401,
         )
 

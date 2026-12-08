@@ -2746,14 +2746,6 @@ button:disabled {
   text-overflow: ellipsis;
 }
 
-.setup-library-namespace {
-  flex: 0 0 auto;
-  color: var(--text-3);
-  font-size: 9.5px;
-  letter-spacing: 0.02em;
-  white-space: nowrap;
-}
-
 .setup-setting-row {
   display: flex;
   align-items: center;

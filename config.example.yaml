@@ -23,11 +23,11 @@ server_header: ""
 trusted_hosts:
   - "*"
 
-# Refuse all database writes: stars, play counts, playlists, scans, and ReKey.
+# Refuse all database writes: stars, play counts, playlists, and scans.
 read_only: false
 
 # Album art cache: maximum cover width/height in pixels (16-2000) and JPEG
-# quality (15-100). Applies when covers are written during a scan/ReKey.
+# quality (15-100). Applies when covers are written during a scan.
 cover_size: 500
 jpeg_quality: 80
 

@@ -6,6 +6,7 @@ and writes only the metadata Tracks itself writes (stars, play counts and
 playlists when not in read-only mode).  Library files are never modified.
 """
 
+import json
 import os
 import sqlite3
 import threading
@@ -307,10 +308,12 @@ class LibraryDB:
             conn.close()
 
     def set_library_identifier(self, root, identifier):
-        """Update a library's identifier without changing its namespace.
+        """Rename a library and immediately rewrite its deterministic song IDs.
 
-        The namespace is the snapshot used for song UUID generation.  It stays
-        unchanged until ReKey recalculates it from the new identifier.
+        The new namespace is the normalized identifier. Song rows keep their
+        metadata and library association; only ``songs.id`` changes. Playlist
+        entries and the saved player queue are remapped in the same transaction.
+        Returns the updated library row plus the old-to-new song ID map.
         """
 
         if self.read_only:
@@ -344,23 +347,101 @@ class LibraryDB:
                             "Library identifier/namespace is already in use: %s"
                             % identifier
                         )
+
+            song_id_map = {}
+            for song in conn.execute(
+                "SELECT id, path FROM songs WHERE library_id = ?",
+                (existing["id"],),
+            ):
+                relative = relative_path(song["path"], existing["path"])
+                if relative is None:
+                    continue
+                new_id = song_uuid(namespace, relative)
+                if new_id != song["id"]:
+                    song_id_map[song["id"]] = new_id
+
+            saved_queue = conn.execute(
+                "SELECT queue_entries, base_queue_entries"
+                " FROM player_queue WHERE id = 1"
+            ).fetchone()
+
             with conn:
                 conn.execute(
-                    "UPDATE libraries SET identifier = ? WHERE id = ?",
-                    (identifier, existing["id"]),
+                    "UPDATE libraries SET identifier = ?, id_namespace = ?"
+                    " WHERE id = ?",
+                    (identifier, namespace, existing["id"]),
                 )
+                if song_id_map:
+                    # Two-phase updates keep primary keys valid even when IDs
+                    # move between rows in the same transaction.
+                    temporary_ids = {}
+                    for old_id in song_id_map:
+                        temporary_id = str(uuid.uuid4()).upper()
+                        temporary_ids[old_id] = temporary_id
+                        conn.execute(
+                            "UPDATE songs SET id = ?"
+                            " WHERE id = ? AND library_id = ?",
+                            (temporary_id, old_id, existing["id"]),
+                        )
+                    conn.executemany(
+                        "UPDATE playlist_items SET song_id = ?"
+                        " WHERE song_id = ?",
+                        [
+                            (new_id, old_id)
+                            for old_id, new_id in song_id_map.items()
+                        ],
+                    )
+                    if saved_queue is not None:
+                        conn.execute(
+                            "UPDATE player_queue SET queue_entries = ?,"
+                            " base_queue_entries = ? WHERE id = 1",
+                            (
+                                self._remap_queue_json(
+                                    saved_queue["queue_entries"], song_id_map
+                                ),
+                                self._remap_queue_json(
+                                    saved_queue["base_queue_entries"],
+                                    song_id_map,
+                                ),
+                            ),
+                        )
+                    conn.executemany(
+                        "UPDATE songs SET id = ? WHERE id = ?",
+                        [
+                            (new_id, temporary_ids[old_id])
+                            for old_id, new_id in song_id_map.items()
+                        ],
+                    )
             row = conn.execute(
                 "SELECT id, path, name, identifier, id_namespace, enabled, "
                 "date_added FROM libraries WHERE id = ?",
                 (existing["id"],),
             ).fetchone()
-            return self._library_row(row)
+            return {**self._library_row(row), "songIDMap": song_id_map}
         except sqlite3.IntegrityError as exc:
             raise ValueError(
                 "Library identifier or namespace is already in use"
             ) from exc
         finally:
             conn.close()
+
+    @staticmethod
+    def _remap_queue_json(raw, song_id_map):
+        """Remap persisted queue-entry song IDs without touching entry IDs."""
+
+        try:
+            entries = json.loads(raw or "[]")
+        except (TypeError, ValueError):
+            return raw or "[]"
+        if not isinstance(entries, list):
+            return raw or "[]"
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            new_id = song_id_map.get(entry.get("songID"))
+            if new_id:
+                entry["songID"] = new_id
+        return json.dumps(entries, separators=(",", ":"))
 
     def relocate_library(self, root, new_root):
         """Move a library to a new root while preserving indexed metadata.
@@ -1062,284 +1143,6 @@ class LibraryDB:
         finally:
             conn.close()
 
-
-    def rekey_libraries(self, identifiers_by_path=None):
-        """Recalculate stable IDs for every library in the database.
-
-        Artists are derived from names, albums from the album artist and
-        title, and songs from the library namespace plus relative path.  Stars,
-        play counts, playlists, dates, and all other metadata are preserved.
-        A SQLite backup is written next to the database before the rewrite.
-        """
-
-        if self.read_only:
-            raise ReadOnlyError("The database is open in read-only mode")
-        conn = connect(self.path, read_only=False)
-        try:
-            libraries = [
-                dict(row) for row in conn.execute(
-                    "SELECT id, path, name, identifier, id_namespace"
-                    " FROM libraries ORDER BY path"
-                ).fetchall()
-            ]
-            identifiers_by_path = {
-                canonical_path(path): identifier
-                for path, identifier in (identifiers_by_path or {}).items()
-                if identifier is not None
-            }
-            namespaces = {}
-            namespace_by_path = {}
-            for library in libraries:
-                source = identifiers_by_path.get(
-                    canonical_path(library["path"]), library["identifier"]
-                )
-                namespace = normalize_identifier(source)
-                if not namespace:
-                    raise ValueError(
-                        "Library identifier must not be empty: %s"
-                        % library["path"]
-                    )
-                if namespace in namespaces.values():
-                    raise ValueError(
-                        "Library namespace is used more than once: %s"
-                        % namespace
-                    )
-                namespaces[library["id"]] = namespace
-                namespace_by_path[
-                    canonical_path(library["path"])
-                ] = namespace
-            if not libraries:
-                return {
-                    "songIDMap": {}, "albumIDMap": {},
-                    "songCount": 0, "albumCount": 0, "artistCount": 0,
-                    "namespaceByPath": {}, "backup": None,
-                }
-
-            backup_path = "%s.rekey-backup-%d.sqlite" % (
-                self.path, int(time.time() * 1000)
-            )
-            backup = sqlite3.connect(backup_path)
-            try:
-                conn.backup(backup)
-            finally:
-                backup.close()
-
-            artists = {
-                row["id"]: row["name"] for row in conn.execute(
-                    "SELECT id, name FROM artists"
-                ).fetchall()
-            }
-            albums = {
-                row["id"]: dict(row) for row in conn.execute(
-                    "SELECT id, title, artist_id, genre, year, artwork"
-                    " FROM albums"
-                ).fetchall()
-            }
-            songs = [
-                dict(row) for row in conn.execute(
-                    "SELECT id, path, library_id, title, artist_id, album_id,"
-                    " genre, year, track, track_total, disc, disc_total,"
-                    " comments, duration, date_added, play_count, rating,"
-                    " loved, last_played, skip_count, mtime, file_size"
-                    " FROM songs"
-                ).fetchall()
-            ]
-            playlist_items = [
-                dict(row) for row in conn.execute(
-                    "SELECT playlist_id, song_id, position, added_at"
-                    " FROM playlist_items"
-                ).fetchall()
-            ]
-
-            new_artists = {}
-
-            def new_artist_id(name):
-                identifier = artist_uuid(name)
-                new_artists[identifier] = name
-                return identifier
-
-            old_to_new_album = {}
-            new_albums = {}
-            for album in albums.values():
-                artist_name = artists.get(album["artist_id"], "")
-                album_artist_id = new_artist_id(artist_name)
-                new_id = album_uuid(album_artist_id, album["title"])
-                old_to_new_album[album["id"]] = new_id
-                existing = new_albums.get(new_id)
-                if existing is None:
-                    new_albums[new_id] = {
-                        "id": new_id,
-                        "title": album["title"],
-                        "artist_id": album_artist_id,
-                        "genre": album["genre"],
-                        "year": album["year"],
-                        "artwork": album["artwork"],
-                    }
-                else:
-                    if not existing["genre"]:
-                        existing["genre"] = album["genre"]
-                    if not existing["year"]:
-                        existing["year"] = album["year"]
-                    if existing["artwork"] is None:
-                        existing["artwork"] = album["artwork"]
-
-            library_by_id = {
-                library["id"]: library for library in libraries
-            }
-            libraries_by_depth = sorted(
-                libraries, key=lambda item: len(item["path"]), reverse=True
-            )
-
-            def owner_library(song):
-                owner = library_by_id.get(song["library_id"])
-                if owner is not None:
-                    return owner
-                song_path = canonical_path(song["path"])
-                for library in libraries_by_depth:
-                    if is_under(song_path, canonical_path(library["path"])):
-                        return library
-                return None
-
-            old_to_new_song = {}
-            new_to_old_song = {}
-            rekeyed_songs = []
-            for song in songs:
-                owner = owner_library(song)
-                new_song_id = song["id"]
-                if owner is not None:
-                    relative = relative_path(
-                        song["path"], owner["path"]
-                    )
-                    if relative is not None:
-                        new_song_id = song_uuid(
-                            namespaces[owner["id"]], relative
-                        )
-                if new_song_id in new_to_old_song:
-                    raise ValueError(
-                        "ReKey produced a duplicate song ID for %s"
-                        % song["path"]
-                    )
-                new_to_old_song[new_song_id] = song["id"]
-                old_to_new_song[song["id"]] = new_song_id
-
-                track_artist_id = new_artist_id(
-                    artists.get(song["artist_id"], "")
-                )
-                old_album = albums.get(song["album_id"])
-                if old_album is not None:
-                    album_artist_id = new_artist_id(
-                        artists.get(old_album["artist_id"], "")
-                    )
-                    new_album_id = old_to_new_album.get(old_album["id"])
-                    if new_album_id is None:
-                        new_album_id = album_uuid(
-                            album_artist_id, old_album["title"]
-                        )
-                        old_to_new_album[old_album["id"]] = new_album_id
-                        new_albums.setdefault(new_album_id, {
-                            "id": new_album_id,
-                            "title": old_album["title"],
-                            "artist_id": album_artist_id,
-                            "genre": old_album["genre"],
-                            "year": old_album["year"],
-                            "artwork": old_album["artwork"],
-                        })
-                else:
-                    album_artist_id = new_artist_id("")
-                    new_album_id = album_uuid(album_artist_id, "")
-                    new_albums.setdefault(new_album_id, {
-                        "id": new_album_id,
-                        "title": "",
-                        "artist_id": album_artist_id,
-                        "genre": "",
-                        "year": "",
-                        "artwork": None,
-                    })
-                rekeyed_songs.append({
-                    **song,
-                    "id": new_song_id,
-                    "library_id": owner["id"] if owner else song["library_id"],
-                    "artist_id": track_artist_id,
-                    "album_id": new_album_id,
-                })
-
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute("DELETE FROM playlist_items")
-                conn.execute("DELETE FROM songs")
-                conn.execute("DELETE FROM albums")
-                conn.execute("DELETE FROM artists")
-                conn.executemany(
-                    "INSERT INTO artists(id, name) VALUES(?, ?)",
-                    sorted(new_artists.items(), key=lambda item: item[1]),
-                )
-                conn.executemany(
-                    "INSERT INTO albums(id, title, artist_id, genre, year,"
-                    " artwork) VALUES(?, ?, ?, ?, ?, ?)",
-                    [
-                        (album["id"], album["title"], album["artist_id"],
-                         album["genre"], album["year"], album["artwork"])
-                        for album in new_albums.values()
-                    ],
-                )
-                conn.executemany(
-                    "INSERT INTO songs(id, path, library_id, title, artist_id,"
-                    " album_id, genre, year, track, track_total, disc,"
-                    " disc_total, comments, duration, date_added, play_count,"
-                    " rating, loved, last_played, skip_count, mtime, file_size)"
-                    " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
-                    " ?, ?, ?, ?, ?, ?)",
-                    [
-                        (
-                            song["id"], song["path"], song["library_id"],
-                            song["title"], song["artist_id"], song["album_id"],
-                            song["genre"], song["year"], song["track"],
-                            song["track_total"], song["disc"],
-                            song["disc_total"], song["comments"],
-                            song["duration"], song["date_added"],
-                            song["play_count"], song["rating"], song["loved"],
-                            song["last_played"], song["skip_count"],
-                            song["mtime"], song["file_size"],
-                        )
-                        for song in rekeyed_songs
-                    ],
-                )
-                conn.executemany(
-                    "INSERT OR IGNORE INTO playlist_items"
-                    "(playlist_id, song_id, position, added_at)"
-                    " VALUES(?, ?, ?, ?)",
-                    [
-                        (
-                            item["playlist_id"],
-                            old_to_new_song.get(item["song_id"], item["song_id"]),
-                            item["position"], item["added_at"],
-                        )
-                        for item in playlist_items
-                    ],
-                )
-                conn.executemany(
-                    "UPDATE libraries SET id_namespace = ? WHERE id = ?",
-                    [
-                        (namespaces[library["id"]], library["id"])
-                        for library in libraries
-                    ],
-                )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-        finally:
-            conn.close()
-
-        return {
-            "songIDMap": old_to_new_song,
-            "albumIDMap": old_to_new_album,
-            "songCount": len(rekeyed_songs),
-            "albumCount": len(new_albums),
-            "artistCount": len(new_artists),
-            "namespaceByPath": namespace_by_path,
-            "backup": os.path.basename(backup_path),
-        }
 
 class LibraryCatalog:
     """In-memory read model of the Tracks library."""

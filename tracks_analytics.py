@@ -45,7 +45,6 @@ class Analytics:
         self._playlist_actions = 0
         self._admin_logins = 0
         self._scans = 0
-        self._rekeys = 0
         self._artwork_rebuilds = 0
         self._settings_changes = 0
         self._rate_limited = 0
@@ -134,8 +133,6 @@ class Analytics:
                 self._admin_logins += 1
             if action == "scan_started" and result == "success":
                 self._scans += 1
-            elif action == "rekey_started" and result == "success":
-                self._rekeys += 1
             elif (
                 action == "artwork_rebuild_started"
                 and result == "success"
@@ -197,7 +194,6 @@ class Analytics:
                     "playlistActions": self._playlist_actions,
                     "adminLogins": self._admin_logins,
                     "scans": self._scans,
-                    "rekeys": self._rekeys,
                     "artworkRebuilds": self._artwork_rebuilds,
                     "settingsChanges": self._settings_changes,
                     "rateLimited": self._rate_limited,

@@ -55,11 +55,11 @@ queue overlay, and a 24pt status bar.
 - Hash-based deep links for albums, songs, playlists, and artists; the copy
   link actions build the full URL from the current scheme, host, and app base
   path.
-- Status bar: Setup gear, Ready/Scanning/ReKeying progress, online client count
+- Status bar: Setup gear, Ready/Scanning progress, online client count
   (globe icon), **Server Cache** usage, and playback state.
 - Database and artwork cache generation from both the command line and the
   in-page **Setup** panel. Setup requires the admin password and offers Quick
-  Scan, Full Scan, ReKey, URL ID format / default sort selection, and admin
+  Scan, Full Scan, URL ID format / default sort selection, and admin
   password changes; it can only operate on libraries already stored in the
   database.
 - Daily runtime and operation logs under `logs/`; archives are gzip-compressed
@@ -72,8 +72,8 @@ queue overlay, and a 24pt status bar.
   `Sec-Fetch-Site`.
 - In-memory usage statistics: the six summary counters are visible in Setup
   without logging in, while per-IP details with current online status,
-  transferred bytes, songs played, playlist actions, scans/ReKey/
-  artwork jobs, rate-limit events, and blocked brute-force logins appear after
+  transferred bytes, songs played, playlist actions, scans/artwork
+  jobs, rate-limit events, and blocked brute-force logins appear after
   admin login. The per-IP table keeps only the 50 most recently active
   addresses; aggregate request and byte counters still include every request.
   Presence is keyed by source IP, so multiple tabs on one machine count once.
@@ -143,7 +143,7 @@ the built-in defaults on first run.
 | `host` / `port` | Listen address, default `127.0.0.1:8765`. Set `host: 0.0.0.0` for LAN access. |
 | `server_header` | Value of the `Server` HTTP response header. Empty (default) omits the header; set a custom string if you want one. |
 | `trusted_hosts` | Host header allowlist. `"*"` (default) accepts any Host; set exact hostnames to reduce DNS rebinding risk when the service is exposed through a proxy. |
-| `read_only` | When `true`, all database writes are blocked: stars, play counts, playlist changes, scans, and ReKey. Playback, streaming, and browsing still work. |
+| `read_only` | When `true`, all database writes are blocked: stars, play counts, playlist changes, and scans. Playback, streaming, and browsing still work. |
 | `jpeg_quality` | Album art cache JPEG quality, 15–100, default 80. |
 | `cover_size` | Maximum album art cache width/height in pixels, 16–2000, default 500. |
 | `transcode_cache_mb` | Transcode cache limit in MiB, shared across all qualities, default 512. `0` transcodes without retaining output. |
@@ -164,8 +164,8 @@ the built-in defaults on first run.
 Library IDs and namespaces are **not** configuration values. They live in the
 `libraries` table of `library.sqlite`, matching the macOS Tracks app:
 
-- `identifier` is the source string used by the next ReKey;
-- `id_namespace` is the frozen namespace snapshot used to derive song UUIDs.
+- `identifier` is the user-editable library ID and the namespace source;
+- `id_namespace` is the normalized identifier used to derive song UUIDs.
 
 Legacy `libraries` or `music_dirs` sections are imported into the database once
 so existing configs keep working; they are no longer required. Legacy
@@ -173,10 +173,10 @@ so existing configs keep working; they are no longer required. Legacy
 back to `config.yaml`.
 
 The library ID can be changed from **Setup** using the **Change ID** button
-next to a library. This updates the database only and keeps the current
-namespace; run **ReKey Database** afterwards to calculate the new namespace and
-song UUIDs.
-ReKey writes the new namespace back to the database, never to `config.yaml`.
+next to a library. Renaming immediately rewrites that library's song UUIDs in
+the database and remaps playlist entries and the saved queue. Album and artist
+IDs do not depend on the library identifier and stay unchanged. The change is
+written to the database, never to `config.yaml`.
 
 The transcode cache is an in-process cache keyed by song ID, quality, source
 file path, mtime, and size. Each configured AAC quality keeps its own entries
@@ -296,7 +296,7 @@ does, only the index is updated; audio files are never modified.
 ### In-page Setup
 
 Click the gear at the bottom left of the status bar to open **Setup**. Adding
-libraries, changing their location, scanning, and ReKey require signing in first:
+libraries, changing their location, and scanning require signing in first:
 
 - Password field: `Enter admin password`
 - Only the SHA-1 of the password is stored, in `admin_password_sha1`
@@ -307,7 +307,7 @@ libraries, changing their location, scanning, and ReKey require signing in first
   Locks and failure counters are in memory only
 - While signed out, library folders, action buttons, and settings are hidden or
   greyed out
-- Scan, ReKey, and artwork progress is visible while signed out, but file paths,
+- Scan and artwork progress is visible while signed out, but file paths,
   error details, and result summaries require admin login
 - **Usage statistics** sits above the bottom **Admin** section. Logged-out
   visitors see the six summary counters; admin login reveals the per-client
@@ -337,11 +337,8 @@ Once signed in you can:
 - **Rebuild Artwork**: re-extract every album cover using the current
   `cover_size` and `jpeg_quality` without rescanning the database;
 - **Change ID**: edit a library's `identifier` from the **Change ID** button.
-  The current namespace stays in the database until ReKey runs;
-- **ReKey Database**: recompute all song, album, and artist IDs while preserving
-  stars, play counts, playlists, and dates. The current namespace is recalculated
-  from each database identifier and stored back in the database. A SQLite backup
-  is written automatically first, and the page must be reloaded afterwards;
+  The new namespace and song IDs are written immediately, and playlist entries
+  plus the saved queue are remapped in the same transaction;
 - **Settings → URL ID format**: display copied album, song, and playlist links
   as UUIDs or URL-safe Base64;
 - **Settings → Default album sort / Sort order**: choose Recently Added, Album
@@ -353,9 +350,9 @@ Once signed in you can:
   password. The new SHA-1 is written to `config.yaml`, every admin token is
   revoked, and you must log in again with the new password.
 
-The Setup library list shows each library's ID with its current namespace in
-grey. Disabled libraries stay in the list with an **Enable** button and can be
-deleted after disabling. The music folder path is only shown after signing in.
+The Setup library list shows each library's ID. Disabled libraries stay in the
+list with an **Enable** button and can be deleted after disabling. The music
+folder path is only shown after signing in.
 Adding libraries, changing their location, disabling/enabling them, and deleting
 their index are admin-only actions; all run against folders on the server
 machine. The backend only scans enabled libraries already stored in the
@@ -374,7 +371,7 @@ Put the resulting 40-character hex string into `admin_password_sha1`.
 
 Two log files are written under `logs_dir`:
 
-- `runtime.log` records startup, scan, ReKey, and server errors. Its threshold is
+- `runtime.log` records startup, scan, and server errors. Its threshold is
   `log_level` (default `INFO`).
 - `operations.log` records admin and library operations. `remoteIp` is the
   client IP resolved from `CF-Connecting-IP` (Cloudflare Tunnel), then
@@ -384,7 +381,7 @@ Two log files are written under `logs_dir`:
   header. Each entry also includes a local timestamp, action, result, user
   agent, HTTP method, path, and action-specific details. It covers admin
   login/logout, password and URL-format changes, library ID changes, scans,
-  ReKey, and playlist changes.
+  and playlist changes.
 
 Both logs use `log_format`: `text` (default) writes timestamped key=value lines,
 while `json` writes one JSON object per line. Set it in `config.yaml` or with
@@ -471,8 +468,9 @@ library   = "library|" + canonicalPath
 Where:
 
 - `normalized(namespace)` is trimmed, NFC-normalized, Unicode lowercased.
-- The namespace is a snapshot. Changing the library `identifier` does not change
-  existing song UUIDs until ReKey runs.
+- The namespace follows the current library `identifier`: renaming a library
+  immediately rewrites its song UUIDs in SQLite and remaps playlist entries and
+  the saved queue.
 - Relative paths are based on the library root, use NFC, and drop the leading
   `/`.
 - Python's `str.lower()` applies context-sensitive final Greek sigma folding,
@@ -555,7 +553,7 @@ What is implemented:
   Playlists) and opens on Albums. There is no volume control because playback
   volume is fixed at 100%; the waveform button selects a configured audio
   quality (default AAC · 128 kbps);
-- the status bar shows the Setup gear followed by Ready / Scanning / ReKeying
+- the status bar shows the Setup gear followed by Ready / Scanning
   progress, the online-IP count with a globe icon, and Server Cache usage;
 - live AAC transcoding for every configured quality and a shared in-memory
   process-lifetime cache, with total usage and entry count in the status bar;
@@ -673,9 +671,9 @@ Coverage includes:
   change/token revocation, and rejection of unauthorized scans;
 - scans using only configured directories and ignoring paths sent by the
   frontend;
-- library IDs/namespaces living in the database, and library ID edits keeping
-  the old namespace until ReKey;
-- song/album/artist IDs, stars, play counts, and playlists surviving a ReKey;
+- library IDs/namespaces living in the database, and library ID edits
+  immediately rewriting song IDs and playlist entries;
+- song IDs, stars, play counts, and playlists surviving a library rename;
 - YAML config path resolution and path-only library entries;
 - runtime/operation log output and gzip archive compression;
 - the basic Flask API flow for bootstrap / songs / album / star (using a

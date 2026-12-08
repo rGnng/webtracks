@@ -423,26 +423,6 @@ def _database_scan_roots(config, db=None):
     return roots
 
 
-def _remap_artwork_cache(cache_dir, album_id_map):
-    changed = 0
-    for old_id, new_id in (album_id_map or {}).items():
-        if not old_id or not new_id or old_id == new_id:
-            continue
-        source = os.path.join(cache_dir, "%s.jpg" % old_id.upper())
-        target = os.path.join(cache_dir, "%s.jpg" % new_id.upper())
-        try:
-            if not os.path.isfile(source):
-                continue
-            if os.path.exists(target):
-                os.remove(source)
-            else:
-                os.replace(source, target)
-            changed += 1
-        except OSError:
-            continue
-    return changed
-
-
 class ScanManager:
     """Runs at most one scan job in a background thread."""
 
@@ -610,115 +590,6 @@ class ScanManager:
         return self.snapshot()
 
 
-class RekeyManager:
-    """Runs one database ReKey in the background."""
-
-    def __init__(self, config, catalog):
-        self.config = config
-        self.catalog = catalog
-        self.lock = threading.Lock()
-        self.job = {
-            "running": False,
-            "phase": "Idle",
-            "message": "",
-            "errors": [],
-            "startedAt": None,
-            "finishedAt": None,
-            "summary": None,
-        }
-
-    def snapshot(self):
-        with self.lock:
-            return {
-                **self.job,
-                "errors": list(self.job.get("errors") or []),
-            }
-
-    def _update(self, **values):
-        with self.lock:
-            self.job.update(values)
-
-    def start(self):
-        if self.config.read_only:
-            raise ReadOnlyError("The server is running in read-only mode")
-        with self.lock:
-            if self.job.get("running"):
-                raise RuntimeError("A ReKey is already running")
-            self.job = {
-                "running": True,
-                "phase": "Starting",
-                "message": "Preparing database ReKey",
-                "errors": [],
-                "startedAt": time.time(),
-                "finishedAt": None,
-                "summary": None,
-            }
-        runtime_log.info("ReKey starting")
-        thread = threading.Thread(
-            target=self._run, name="webtracks-rekey", daemon=True
-        )
-        thread.start()
-        return self.snapshot()
-
-    def _run(self):
-        errors = []
-        summary = None
-        try:
-            db = LibraryDB(self.config.database, read_only=False)
-            _seed_library_paths(self.config, db)
-            self._update(
-                phase="Rekeying database",
-                message="Recalculating song, album, and artist IDs",
-            )
-            # Library identifiers and namespaces are database state. ReKey
-            # reads the identifier from each row and writes the new namespace
-            # back to the same row; config.yaml only stores folder paths.
-            result = db.rekey_libraries()
-            self._update(
-                phase="Updating artwork cache",
-                message="Moving cached artwork to the new album IDs",
-            )
-            artwork = _remap_artwork_cache(
-                self.config.artwork, result.get("albumIDMap")
-            )
-            self._update(
-                phase="Reloading catalog",
-                message="Refreshing the in-memory library",
-            )
-            self.catalog.reload()
-            summary = {
-                "songs": result.get("songCount", 0),
-                "albums": result.get("albumCount", 0),
-                "artists": result.get("artistCount", 0),
-                "artwork": artwork,
-                "backup": result.get("backup"),
-            }
-            self._update(
-                phase="Done",
-                message="ReKey complete",
-                summary=summary,
-            )
-            runtime_log.info(
-                "ReKey complete; songs=%s albums=%s artists=%s artwork=%s "
-                "backup=%s",
-                summary["songs"], summary["albums"], summary["artists"],
-                summary["artwork"], summary["backup"],
-            )
-        except Exception as exc:
-            errors.append(str(exc))
-            runtime_log.exception("ReKey failed")
-            self._update(
-                phase="Error",
-                message=str(exc),
-                errors=errors,
-                summary=summary,
-            )
-        finally:
-            with self.lock:
-                self.job["running"] = False
-                self.job["finishedAt"] = time.time()
-
-
 class ArtworkManager:
     """Rebuild cached album covers in a background thread."""
 
@@ -861,7 +732,7 @@ def _error(message, status=400):
 def _public_job(job, authenticated):
     """Return a background job snapshot without filesystem details.
 
-    Scan, ReKey, and artwork jobs keep absolute paths in ``message``,
+    Scan and artwork jobs keep absolute paths in ``message``,
     ``errors``, and ``summary``.  Only admins need those details; public
     clients get progress fields so the status bar and setup sheet still work.
     """
@@ -1046,7 +917,6 @@ def create_app(config):
         _seed_library_paths(config, catalog.db)
         catalog.reload()
     scans = ScanManager(config, catalog)
-    rekeys = RekeyManager(config, catalog)
     artworks = ArtworkManager(config, catalog)
     analytics = Analytics()
     admin_auth = AdminAuth(config.admin_password_sha1)
@@ -1065,7 +935,6 @@ def create_app(config):
     app.extensions["tracks_catalog"] = catalog
     app.extensions["tracks_config"] = config
     app.extensions["tracks_scans"] = scans
-    app.extensions["tracks_rekeys"] = rekeys
     app.extensions["tracks_artworks"] = artworks
     app.extensions["tracks_analytics"] = analytics
     app.extensions["tracks_admin_auth"] = admin_auth
@@ -1532,7 +1401,6 @@ def create_app(config):
             "coverSize": config.cover_size,
             "jpegQuality": config.jpeg_quality,
             "scan": _public_job(scans.snapshot(), authenticated),
-            "rekey": _public_job(rekeys.snapshot(), authenticated),
             "artworkJob": _public_job(artworks.snapshot(), authenticated),
         })
 
@@ -1572,8 +1440,6 @@ def create_app(config):
             return _error("The server is running in read-only mode", 403)
         if scans.snapshot().get("running"):
             return _error("A scan is already running", 409)
-        if rekeys.snapshot().get("running"):
-            return _error("A ReKey is already running", 409)
         if artworks.snapshot().get("running"):
             return _error("An artwork rebuild is already running", 409)
         body = request.get_json(silent=True) or {}
@@ -1635,8 +1501,6 @@ def create_app(config):
             return _error("The server is running in read-only mode", 403)
         if scans.snapshot().get("running"):
             return _error("A scan is already running", 409)
-        if rekeys.snapshot().get("running"):
-            return _error("A ReKey is already running", 409)
         if artworks.snapshot().get("running"):
             return _error("An artwork rebuild is already running", 409)
         body = request.get_json(silent=True) or {}
@@ -1720,8 +1584,6 @@ def create_app(config):
             return _error("The server is running in read-only mode", 403)
         if scans.snapshot().get("running"):
             return _error("A scan is already running", 409)
-        if rekeys.snapshot().get("running"):
-            return _error("A ReKey is already running", 409)
         if artworks.snapshot().get("running"):
             return _error("An artwork rebuild is already running", 409)
         body = request.get_json(silent=True) or {}
@@ -1765,8 +1627,6 @@ def create_app(config):
             return _error("The server is running in read-only mode", 403)
         if scans.snapshot().get("running"):
             return _error("A scan is already running", 409)
-        if rekeys.snapshot().get("running"):
-            return _error("A ReKey is already running", 409)
         if artworks.snapshot().get("running"):
             return _error("An artwork rebuild is already running", 409)
         body = request.get_json(silent=True) or {}
@@ -1823,8 +1683,6 @@ def create_app(config):
             return _error("The server is running in read-only mode", 403)
         if scans.snapshot().get("running"):
             return _error("A scan is already running", 409)
-        if rekeys.snapshot().get("running"):
-            return _error("A ReKey is already running", 409)
         if artworks.snapshot().get("running"):
             return _error("An artwork rebuild is already running", 409)
         body = request.get_json(silent=True) or {}
@@ -1892,8 +1750,6 @@ def create_app(config):
             return _error("The server is running in read-only mode", 403)
         if scans.snapshot().get("running"):
             return _error("A scan is already running", 409)
-        if rekeys.snapshot().get("running"):
-            return _error("A ReKey is already running", 409)
         body = request.get_json(silent=True) or {}
         root = canonical_path(body.get("path") or "")
         identifier = str(body.get("identifier") or "").strip()
@@ -1929,14 +1785,13 @@ def create_app(config):
         except ValueError as exc:
             return _error(str(exc), 409)
         catalog.reload()
-        namespace = normalize_identifier(updated.get("id_namespace") or "")
         _log_operation(
             "library_identifier_changed",
             "success",
             path=target["path"],
             oldIdentifier=target.get("identifier"),
             newIdentifier=identifier,
-            rekeyRequired=key != namespace,
+            songs=len(updated.get("songIDMap") or {}),
         )
         return _json_response({
             "library": {
@@ -1944,7 +1799,7 @@ def create_app(config):
                 "namespace": updated["id_namespace"],
                 "path": updated["path"],
             },
-            "rekeyRequired": key != namespace,
+            "songIDMap": updated.get("songIDMap") or {},
         })
 
     @app.post("/api/setup/login")
@@ -2110,8 +1965,6 @@ def create_app(config):
         unauthorized = _require_admin()
         if unauthorized is not None:
             return unauthorized
-        if rekeys.snapshot().get("running"):
-            return _error("A ReKey is already running", 409)
         if artworks.snapshot().get("running"):
             return _error("An artwork rebuild is already running", 409)
         body = request.get_json(silent=True) or {}
@@ -2138,31 +1991,6 @@ def create_app(config):
         except RuntimeError as exc:
             return _error(str(exc), 409)
 
-    @app.post("/api/setup/rekey")
-    def api_setup_rekey():
-        unauthorized = _require_admin()
-        if unauthorized is not None:
-            return unauthorized
-        if scans.snapshot().get("running"):
-            return _error("A scan is already running", 409)
-        if artworks.snapshot().get("running"):
-            return _error("An artwork rebuild is already running", 409)
-        try:
-            job = rekeys.start()
-            _log_operation("rekey_started", "success", actor="admin")
-            return _json_response({"job": job}, status=202)
-        except ReadOnlyError as exc:
-            return _error(str(exc), 403)
-        except RuntimeError as exc:
-            return _error(str(exc), 409)
-
-    @app.get("/api/setup/rekey")
-    def api_setup_rekey_status():
-        authenticated = admin_auth.is_authenticated(_admin_token())
-        return _json_response(
-            _public_job(rekeys.snapshot(), authenticated)
-        )
-
     @app.post("/api/setup/artwork")
     def api_setup_artwork():
         unauthorized = _require_admin()
@@ -2170,8 +1998,6 @@ def create_app(config):
             return unauthorized
         if scans.snapshot().get("running"):
             return _error("A scan is already running", 409)
-        if rekeys.snapshot().get("running"):
-            return _error("A ReKey is already running", 409)
         if artworks.snapshot().get("running"):
             return _error("An artwork rebuild is already running", 409)
         try:
@@ -2201,8 +2027,6 @@ def create_app(config):
         unauthorized = _require_admin()
         if unauthorized is not None:
             return unauthorized
-        if rekeys.snapshot().get("running"):
-            return _error("A ReKey is already running", 409)
         if artworks.snapshot().get("running"):
             return _error("An artwork rebuild is already running", 409)
         body = request.get_json(silent=True) or {}
@@ -2237,12 +2061,8 @@ def create_app(config):
     def api_status():
         online = presence.touch(_client_ip())
         scan = scans.snapshot()
-        rekey = rekeys.snapshot()
         artwork = artworks.snapshot()
-        if rekey.get("running"):
-            state = "rekeying"
-            job = rekey
-        elif scan.get("running"):
+        if scan.get("running"):
             state = "scanning"
             job = scan
         elif artwork.get("running"):

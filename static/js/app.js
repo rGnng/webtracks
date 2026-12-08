@@ -84,8 +84,6 @@
     setupInfo: null,
     setupError: "",
     adminAuthenticated: false,
-    rekeyJob: null,
-    rekeyTimer: null,
     artworkJob: null,
     artworkTimer: null,
     setupStats: null,
@@ -857,8 +855,6 @@
         const percent = total > 0
           ? ` ${Math.min(100, Math.round(completed / total * 100))}%` : "";
         label = `Scanning · ${info.phase || "Working"}${percent}`;
-      } else if (state === "rekeying") {
-        label = `ReKeying · ${info.phase || "Working"}`;
       } else if (state === "artwork") {
         const total = Number(info.total) || 0;
         const completed = Number(info.completed) || 0;
@@ -3179,6 +3175,27 @@
     refreshCurrentIndicators();
   }
 
+  function remapPlayerSongIds(songIDMap) {
+    if (!songIDMap || !Object.keys(songIDMap).length) return;
+    const mapId = (id) => songIDMap[id] || id;
+    const remapSong = (song) => {
+      if (!song || !songIDMap[song.id]) return song;
+      return { ...song, id: songIDMap[song.id] };
+    };
+    player.queue = player.queue.map(remapSong);
+    player.baseQueue = player.baseQueue.map(remapSong);
+    player.history = player.history.map(remapSong);
+    if (player.loadedSongId) player.loadedSongId = mapId(player.loadedSongId);
+    if (player.pendingRecord) player.pendingRecord = mapId(player.pendingRecord);
+    if (state.lcdSongId) state.lcdSongId = mapId(state.lcdSongId);
+    if (player.missing && player.missing.size) {
+      player.missing = new Set(
+        Array.from(player.missing, (id) => mapId(id)),
+      );
+    }
+    savePlayer();
+  }
+
   function addHistory(song) {
     if (!song) return;
     player.history = player.history.filter((item) => item.id !== song.id);
@@ -4412,11 +4429,6 @@
         state.statsError = "";
       }
       applySetupInfo(info);
-      if (info.rekey && info.rekey.running) {
-        renderRekeyProgress(info.rekey);
-        scheduleRekeyPoll();
-        return;
-      }
       if (info.scan && info.scan.running) {
         renderScanProgress(info.scan);
         scheduleScanPoll();
@@ -4439,7 +4451,6 @@
     state.adminAuthenticated = Boolean(info && info.authenticated);
     if (!state.adminAuthenticated) setAdminToken("");
     if (info && info.scan) state.scanJob = info.scan;
-    if (info && info.rekey) state.rekeyJob = info.rekey;
     if (info && info.artworkJob) state.artworkJob = info.artworkJob;
     if (info && ["uuid", "base64url"].includes(info.urlIdFormat)) {
       state.urlIdFormat = info.urlIdFormat;
@@ -4479,9 +4490,6 @@
           <div class="setup-library-title">
             <span class="setup-library-name">${esc(
               library.identifier || library.name || library.path || "—"
-            )}</span>
-            <span class="setup-library-namespace">current namespace: ${esc(
-              library.namespace || "—"
             )}</span>
             ${libraryEnabled ? "" : '<span class="setup-library-badge">Disabled</span>'}
           </div>
@@ -4576,7 +4584,6 @@
       ["Logins", totals.adminLogins],
       ["Admin bruteforce blocked", totals.adminBruteforceBlocked],
       ["Scans", totals.scans],
-      ["ReKeys", totals.rekeys],
       ["Artwork rebuilds", totals.artworkRebuilds],
       ["Settings changes", totals.settingsChanges],
       ["Rate limited", totals.rateLimited],
@@ -4666,16 +4673,6 @@
 
   function setupStatusHtml() {
     const scan = state.scanJob;
-    const rekey = state.rekeyJob;
-    if (rekey && !rekey.running && rekey.phase === "Error") {
-      return `<div class="field-help setup-error">ReKey failed: ${esc(rekey.message || "unknown error")}</div>`;
-    }
-    if (rekey && !rekey.running && rekey.phase === "Done" && rekey.summary) {
-      return `<div class="field-help">ReKey complete. Reload the player to use the new IDs.</div>
-        <div class="setup-actions">
-          <button class="primary-button" type="button" data-action="rekey-reload">Reload Player</button>
-        </div>`;
-    }
     if (scan && !scan.running && scan.phase === "Error") {
       return `<div class="field-help setup-error">Last scan failed: ${esc(scan.message || "unknown error")}</div>`;
     }
@@ -4693,9 +4690,8 @@
     const info = state.setupInfo || {};
     const readOnly = Boolean(info.readOnly ?? state.readOnly);
     const scan = state.scanJob || info.scan || {};
-    const rekey = state.rekeyJob || info.rekey || {};
     const artwork = state.artworkJob || info.artworkJob || {};
-    const busy = Boolean(scan.running || rekey.running || artwork.running);
+    const busy = Boolean(scan.running || artwork.running);
     const enabled = state.adminAuthenticated && !readOnly && !busy;
     const disabled = enabled ? "" : "disabled";
     const settingsEnabled = state.adminAuthenticated && !readOnly;
@@ -4803,14 +4799,14 @@
           <div>
             <div class="sheet-title">Setup</div>
             <div class="sheet-subtitle">
-              Manage library IDs, scan folders, and rebuild database identifiers.
+              Manage library IDs, scan folders, and rebuild artwork.
             </div>
           </div>
           <button class="sheet-close" type="button" data-action="close-modal"
                   title="Close">×</button>
         </div>
         <div class="sheet-body">
-          ${readOnly ? '<div class="field-help">This server is running in read-only mode. Scanning and ReKey are disabled.</div>' : ""}
+          ${readOnly ? '<div class="field-help">This server is running in read-only mode. Scanning is disabled.</div>' : ""}
           <div class="setup-section">
             <div class="field-label">Libraries</div>
             ${setupLibrariesHtml(enabled, state.adminAuthenticated)}
@@ -4831,10 +4827,6 @@
               <button class="secondary-button" type="button"
                       data-action="setup-rebuild-artwork" ${disabled}>
                 Rebuild Artwork
-              </button>
-              <button class="danger-button" type="button"
-                      data-action="setup-rekey" ${disabled}>
-                ReKey Database
               </button>
             </div>
             ${setupStatusHtml()}
@@ -4877,7 +4869,6 @@
     state.libraryIdTarget = {
       path: library.path,
       identifier: library.identifier || "",
-      namespace: library.namespace || "",
       name: library.name || library.path,
     };
     el.modalRoot.innerHTML = `
@@ -4899,8 +4890,7 @@
                    value="${esc(library.identifier || "")}"
                    aria-label="Library ID">
           </label>
-          <div class="field-help">Current namespace: ${esc(library.namespace || "—")}</div>
-          <div class="field-help">ReKey is required to apply the new namespace and song IDs.</div>
+          <div class="field-help">Changing the ID immediately rewrites this library's song IDs and updates playlists and the saved queue.</div>
           <div id="library-id-error" class="field-help setup-error"></div>
           <div class="sheet-actions">
             <button class="secondary-button" type="button"
@@ -4946,11 +4936,36 @@
           identifier,
         }),
       });
+      const songIDMap = data.songIDMap || {};
+      const wasPlaying = player.playing;
+      const elapsed = Number.isFinite(audio.currentTime)
+        ? audio.currentTime : player.elapsed;
+      const previousSong = currentSong();
+      remapPlayerSongIds(songIDMap);
+      if (previousSong && songIDMap[previousSong.id]) {
+        const song = currentSong();
+        if (song) {
+          player.pendingRecord = false;
+          player.pendingSeek = elapsed;
+          player.pendingPlay = wasPlaying;
+          player.loadedSongId = null;
+          audio.src = audioURL(song);
+          audio.volume = 1;
+          audio.load();
+          setAudioBuffering(true);
+          if (wasPlaying) {
+            const promise = audio.play();
+            if (promise && promise.catch) promise.catch(() => {});
+          }
+          renderPlayerUI();
+          refreshCurrentIndicators();
+          savePlayerState();
+        }
+      }
       closeModal();
+      await refreshAfterScan();
       await openSetupModal();
-      toast(data.rekeyRequired
-        ? "Library ID updated. Run ReKey to apply the new namespace."
-        : "Library ID updated");
+      toast("Library ID updated");
     } catch (error) {
       if (button) button.disabled = false;
       if (error.status === 401) {
@@ -5661,68 +5676,6 @@
       toast(error.message, { error: true });
     }
   }
-
-  function promptSetupRekey() {
-    if (!state.adminAuthenticated) {
-      state.setupError = "Log in to run a ReKey.";
-      renderSetup();
-      return;
-    }
-    confirmDialog({
-      title: "ReKey Database?",
-      message: "Recalculate every song, album, and artist ID. "
-        + "Playlists, stars, and play counts are preserved. "
-        + "A database backup is created first.",
-      confirmLabel: "ReKey",
-      danger: true,
-      onConfirm: () => startSetupRekey(),
-    });
-  }
-
-  async function startSetupRekey() {
-    state.modalMode = "setup";
-    state.setupOpen = true;
-    el.modalRoot.classList.remove("hidden");
-    el.modalRoot.innerHTML = `
-      <div class="sheet setup-sheet" role="dialog" aria-modal="true" aria-label="Setup">
-        <div class="sheet-header">
-          <img class="app-mark-small" src="/static/app-icon.svg" alt="">
-          <div>
-            <div class="sheet-title">ReKey Database</div>
-            <div class="sheet-subtitle">Starting ReKey…</div>
-          </div>
-          <button class="sheet-close" type="button" data-action="close-modal"
-                  title="Close">×</button>
-        </div>
-        <div class="sheet-body">
-          <div class="center-state">
-            ${spinnerHtml()}
-            <div class="state-note">Starting ReKey…</div>
-          </div>
-        </div>
-      </div>`;
-    try {
-      const data = await api("/api/setup/rekey", {
-        method: "POST",
-        headers: adminHeaders(),
-      });
-      state.rekeyJob = data.job;
-      renderRekeyProgress(data.job);
-      refreshSystemStatus();
-      scheduleRekeyPoll();
-    } catch (error) {
-      if (error.status === 401) {
-        setAdminToken("");
-        state.adminAuthenticated = false;
-        state.setupError = "Session expired. Enter the admin password again.";
-        renderSetup();
-        return;
-      }
-      toast(error.message, { error: true });
-      openSetupModal();
-    }
-  }
-
   function renderMissingSongsReview(summary, job) {
     const songs = summary.missingSongs || [];
     state.modalMode = "missing-review";
@@ -5956,98 +5909,6 @@
       toast(`Scan status unavailable: ${error.message}`, { error: true });
     }
   }
-
-  function renderRekeyProgress(job) {
-    state.modalMode = "setup";
-    state.setupOpen = true;
-    el.modalRoot.classList.remove("hidden");
-    const running = Boolean(job.running);
-    const phase = job.phase || "Rekeying";
-    const summary = job.summary || null;
-    const errors = (job.errors || []).slice(0, 8);
-    let actions;
-    if (running) {
-      actions = '<button class="secondary-button" type="button" data-action="close-modal">Hide</button>';
-    } else if (job.phase === "Error") {
-      actions = '<button class="secondary-button" type="button" data-action="setup-back">Back to Setup</button>'
-        + '<button class="secondary-button" type="button" data-action="close-modal">Close</button>';
-    } else {
-      actions = '<button class="secondary-button" type="button" data-action="setup-back">Back to Setup</button>'
-        + '<button class="primary-button" type="button" data-action="rekey-reload">Reload Player</button>';
-    }
-    let summaryHtml = "";
-    if (!running && summary) {
-      summaryHtml = `
-        <div class="field-help">
-          ${Number(summary.songs || 0).toLocaleString()} songs ·
-          ${Number(summary.albums || 0).toLocaleString()} albums ·
-          ${Number(summary.artists || 0).toLocaleString()} artists ·
-          ${Number(summary.artwork || 0).toLocaleString()} artwork files moved
-          ${summary.backup ? ` · backup: ${esc(summary.backup)}` : ""}
-        </div>`;
-    }
-    el.modalRoot.innerHTML = `
-      <div class="sheet setup-sheet" role="dialog" aria-modal="true" aria-label="Setup">
-        <div class="sheet-header">
-          <img class="app-mark-small" src="/static/app-icon.svg" alt="">
-          <div>
-            <div class="sheet-title">${running ? "ReKeying Database" : job.phase === "Error" ? "ReKey Failed" : "ReKey Complete"}</div>
-            <div class="sheet-subtitle">${running
-              ? "Recalculating stable IDs and moving artwork."
-              : "Playlists, stars, and play counts were preserved."}</div>
-          </div>
-          <button class="sheet-close" type="button" data-action="close-modal"
-                  title="Close">×</button>
-        </div>
-        <div class="sheet-body">
-          <div class="scan-progress">
-            <div class="scan-progress-head">
-              ${running ? spinnerHtml("compact") : ""}
-              <span>${esc(phase)}</span>
-            </div>
-            <div class="progress-track">
-              <div class="progress-fill ${running ? "indeterminate" : ""}"></div>
-            </div>
-            <div class="scan-progress-detail">${esc(job.message || "")}</div>
-            ${summaryHtml}
-          </div>
-          ${errors.length ? `<ul class="scan-error-list">${errors.map((error) => `<li>${esc(error)}</li>`).join("")}</ul>` : ""}
-          <div class="field-help">Reload the player after ReKey so the updated song IDs are loaded.</div>
-          <div class="sheet-actions">${actions}</div>
-        </div>
-      </div>`;
-  }
-
-  function scheduleRekeyPoll() {
-    if (state.rekeyTimer) clearTimeout(state.rekeyTimer);
-    state.rekeyTimer = setTimeout(pollRekey, 650);
-  }
-
-  async function pollRekey() {
-    state.rekeyTimer = null;
-    if (!state.setupOpen) return;
-    try {
-      const job = await api("/api/setup/rekey", {
-        headers: adminHeaders(),
-      });
-      state.rekeyJob = job;
-      if (state.setupOpen && state.modalMode === "setup") {
-        renderRekeyProgress(job);
-      }
-      refreshSystemStatus();
-      if (job.running) scheduleRekeyPoll();
-    } catch (error) {
-      toast(`ReKey status unavailable: ${error.message}`, { error: true });
-    }
-  }
-
-  function reloadAfterRekey() {
-    for (const key of [PLAYER_KEY, PLAYER_STATE_KEY, PLAYER_QUEUE_KEY]) {
-      try { localStorage.removeItem(key); } catch (_) {}
-    }
-    window.location.reload();
-  }
-
   async function startSetupArtwork() {
     if (!state.adminAuthenticated) {
       state.setupError = "Log in to rebuild artwork.";
@@ -7086,8 +6947,6 @@
         startSetupScan("quick");
       } else if (action === "setup-full-scan") {
         startSetupScan("full");
-      } else if (action === "setup-rekey") {
-        promptSetupRekey();
       } else if (action === "setup-rebuild-artwork") {
         startSetupArtwork();
       } else if (action === "artwork-reload") {
@@ -7103,8 +6962,6 @@
         renderSetup();
       } else if (action === "setup-back") {
         openSetupModal();
-      } else if (action === "rekey-reload") {
-        reloadAfterRekey();
       } else if (action === "edit-library-id") {
         openLibraryIdDialog(actionEl.dataset.path || "");
       } else if (action === "library-id-save") {
